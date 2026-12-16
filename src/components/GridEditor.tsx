@@ -12,17 +12,22 @@ import {
 
 export type Lane = 'H' | 'S' | 'K' | 'T1' | 'T2' | 'T3' | 'T4' | 'ST';
 
+// P is a display-only row. Both feet are still stored in the legacy K lane.
+type GridLane = Lane | 'P';
+
 interface Props {
   groove: GrooveData;
   currentCell: number;
   showToms: boolean;
   showSticking: boolean;
+  /** Display independent kick and pedal hi-hat rows without changing the URL format. */
+  splitFeet?: boolean;
   onToggle: (lane: Lane, index: number) => void;
   /** Set a cell to an explicit tab character (null = clear). */
   onSetCell: (lane: Lane, index: number, char: string | null) => void;
 }
 
-const LANE_LABELS: Record<Lane, string> = {
+const LANE_LABELS: Record<GridLane, string> = {
   ST: 'Sticking',
   H: 'Hi-hat',
   T1: 'Hi tom',
@@ -31,6 +36,7 @@ const LANE_LABELS: Record<Lane, string> = {
   T3: 'Low tom', // no grid row; still parsed from URLs
   T4: 'Floor tom',
   K: 'Kick',
+  P: 'Stepped hi-hat',
 };
 
 /** Top-to-bottom like a kit: sticking, cymbals, rack toms, snare, floor tom, kick. */
@@ -74,8 +80,8 @@ const MENU_ITEMS: Record<'H' | 'S' | 'K' | 'T' | 'ST', MenuItem[]> = {
   K: [
     { char: null, label: 'Off' },
     { char: 'o', label: 'Kick' },
-    { char: 'x', label: 'Hi-hat foot splash' },
-    { char: 'X', label: 'Kick + splash' },
+    { char: 'x', label: 'Stepped hi-hat' },
+    { char: 'X', label: 'Kick + stepped hi-hat' },
   ],
   T: [
     { char: null, label: 'Off' },
@@ -83,8 +89,13 @@ const MENU_ITEMS: Record<'H' | 'S' | 'K' | 'T' | 'ST', MenuItem[]> = {
   ],
 };
 
+const SPLIT_FOOT_MENU: Record<'K' | 'P', MenuItem[]> = {
+  K: [ { char: null, label: 'Off' }, { char: 'o', label: 'Kick' } ],
+  P: [ { char: null, label: 'Off' }, { char: 'x', label: 'Stepped hi-hat' } ],
+};
+
 interface MenuState {
-  lane: Lane;
+  lane: GridLane;
   index: number;
   x: number;
   y: number;
@@ -104,6 +115,7 @@ export function GridEditor({
   currentCell,
   showToms,
   showSticking,
+  splitFeet = false,
   onToggle,
   onSetCell,
 }: Props) {
@@ -119,8 +131,13 @@ export function GridEditor({
   const perBeat = cellsPerBeat(groove.timeSig, groove.div);
   const perMeasure = cellsPerMeasure(groove.timeSig, groove.div);
 
-  const openMenu = (lane: Lane, index: number, x: number, y: number) => {
-    const itemCount = MENU_ITEMS[menuKey(lane)].length;
+  const itemsFor = (lane: GridLane): MenuItem[] => {
+    if (lane === 'P' || (splitFeet && lane === 'K')) return SPLIT_FOOT_MENU[lane];
+    return MENU_ITEMS[menuKey(lane)];
+  };
+
+  const openMenu = (lane: GridLane, index: number, x: number, y: number) => {
+    const itemCount = itemsFor(lane).length;
     menuOpenedAt.current = Date.now();
     setMenu({
       lane,
@@ -150,13 +167,17 @@ export function GridEditor({
     };
   }, [menu]);
 
-  const lanes = LANE_ORDER.filter((l) => {
+  const displayOrder: GridLane[] = splitFeet ? [...LANE_ORDER, 'P'] : LANE_ORDER;
+  const lanes = displayOrder.filter((l) => {
     if (l === 'ST') return showSticking;
     if (l.startsWith('T')) return showToms;
     return true;
   });
 
-  const laneChar = (lane: Lane, i: number): string => {
+  const laneChar = (lane: GridLane, i: number): string => {
+    const feet = groove.kick[i];
+    if (lane === 'P') return feet === 'splash' || feet === 'kickAndSplash' ? 'x' : '';
+    if (splitFeet && lane === 'K') return feet === 'normal' || feet === 'kickAndSplash' ? 'o' : '';
     if (lane === 'ST') {
       const s = groove.stickings[i];
       return s ? STICKING_HIT_TO_CHAR[s] : '';
@@ -177,7 +198,23 @@ export function GridEditor({
     return t ? 'o' : '';
   };
 
-  const cellClass = (lane: Lane, i: number): string => {
+  // Preserve the other foot, including on a right-click/long-press clear.
+  // Existing K=x (pedal) and K=X (both) remain byte-compatible with old grooves.
+  const setDisplayCell = (lane: GridLane, i: number, char: string | null) => {
+    if (lane === 'P' || (splitFeet && lane === 'K')) {
+      const kick = lane === 'K' ? char !== null : laneChar('K', i) !== '';
+      const pedal = lane === 'P' ? char !== null : laneChar('P', i) !== '';
+      onSetCell('K', i, kick ? (pedal ? 'X' : 'o') : (pedal ? 'x' : null));
+    } else onSetCell(lane, i, char);
+  };
+
+  const activateCell = (lane: GridLane, i: number) => {
+    if (lane === 'P' || (splitFeet && lane === 'K')) {
+      setDisplayCell(lane, i, laneChar(lane, i) ? null : lane === 'P' ? 'x' : 'o');
+    } else onToggle(lane, i);
+  };
+
+  const cellClass = (lane: GridLane, i: number): string => {
     const classes = ['cell'];
     if (i % perMeasure === 0) classes.push('measure-start');
     else if (i % perBeat === 0) classes.push('beat-start');
@@ -186,7 +223,7 @@ export function GridEditor({
     return classes.join(' ');
   };
 
-  const menuItems: MenuItem[] = menu ? MENU_ITEMS[menuKey(menu.lane)] : [];
+  const menuItems: MenuItem[] = menu ? itemsFor(menu.lane) : [];
 
   return (
     <div className="grid-editor" style={{ ['--cells' as string]: n }}>
@@ -198,7 +235,7 @@ export function GridEditor({
               <button
                 key={i}
                 className={cellClass(lane, i)}
-                onClick={() => onToggle(lane, i)}
+                onClick={() => activateCell(lane, i)}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   openMenu(lane, i, e.clientX, e.clientY);
@@ -242,6 +279,8 @@ export function GridEditor({
                   longPress.current = null;
                 }}
                 title={`${LANE_LABELS[lane]} — cell ${i + 1} (right-click or long-press for all sounds)`}
+                aria-label={splitFeet && (lane === 'K' || lane === 'P') ? `${LANE_LABELS[lane]}, cell ${i + 1}` : undefined}
+                aria-pressed={splitFeet && (lane === 'K' || lane === 'P') ? !!laneChar(lane, i) : undefined}
               >
                 {laneChar(lane, i)}
               </button>
@@ -273,7 +312,7 @@ export function GridEditor({
                     : 'cell-menu-item'
                 }
                 onClick={() => {
-                  onSetCell(menu.lane, menu.index, item.char);
+                  setDisplayCell(menu.lane, menu.index, item.char);
                   setMenu(null);
                 }}
               >
